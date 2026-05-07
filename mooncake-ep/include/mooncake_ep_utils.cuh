@@ -335,19 +335,27 @@ __device__ __forceinline__ void fence_view_async_shared() {
 }
 
 __device__ __forceinline__ void fence_barrier_init() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster; \n" ::);
+#endif
 }
 
 __device__ __forceinline__ void mbarrier_init(uint64_t *mbar_ptr,
                                               uint32_t arrive_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto mbar_int_ptr =
         static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile("mbarrier.init.shared::cta.b64 [%1], %0;" ::"r"(arrive_count),
                  "r"(mbar_int_ptr));
+#else
+    (void)mbar_ptr;
+    (void)arrive_count;
+#endif
 }
 
 __device__ __forceinline__ void mbarrier_wait(uint64_t *mbar_ptr,
                                               uint32_t &phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto mbar_int_ptr =
         static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile(
@@ -361,20 +369,31 @@ __device__ __forceinline__ void mbarrier_wait(uint64_t *mbar_ptr,
         "}" ::"r"(mbar_int_ptr),
         "r"(phase), "r"(0x989680));
     phase ^= 1;
+#else
+    (void)mbar_ptr;
+    (void)phase;
+#endif
 }
 
 __device__ __forceinline__ void mbarrier_arrive_and_expect_tx(
     uint64_t *mbar_ptr, int num_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto mbar_int_ptr =
         static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile(
         "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0; \n\t" ::"r"(
             num_bytes),
         "r"(mbar_int_ptr));
+#else
+    (void)mbar_ptr;
+    (void)num_bytes;
+#endif
 }
 
 __device__ __forceinline__ void tma_store_fence() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.proxy.async.shared::cta;");
+#endif
 }
 
 constexpr uint64_t kEvictFirst = 0x12f0000000000000;
@@ -384,6 +403,7 @@ __device__ __forceinline__ void tma_load_1d(const void *smem_ptr,
                                             const void *gmem_ptr,
                                             uint64_t *mbar_ptr, int num_bytes,
                                             bool evict_first = true) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto mbar_int_ptr =
         static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     auto smem_int_ptr =
@@ -394,12 +414,20 @@ __device__ __forceinline__ void tma_load_1d(const void *smem_ptr,
         "cache_hint [%0], [%1], %2, [%3], %4;\n" ::"r"(smem_int_ptr),
         "l"(gmem_ptr), "r"(num_bytes), "r"(mbar_int_ptr), "l"(cache_hint)
         : "memory");
+#else
+    (void)smem_ptr;
+    (void)gmem_ptr;
+    (void)mbar_ptr;
+    (void)num_bytes;
+    (void)evict_first;
+#endif
 }
 
 __device__ __forceinline__ void tma_store_1d(const void *smem_ptr,
                                              const void *gmem_ptr,
                                              int num_bytes,
                                              bool evict_first = true) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto smem_int_ptr =
         static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     const auto cache_hint = evict_first ? kEvictFirst : kEvictNormal;
@@ -409,11 +437,40 @@ __device__ __forceinline__ void tma_store_1d(const void *smem_ptr,
         "r"(smem_int_ptr), "r"(num_bytes), "l"(cache_hint)
         : "memory");
     asm volatile("cp.async.bulk.commit_group;");
+#else
+    (void)smem_ptr;
+    (void)gmem_ptr;
+    (void)num_bytes;
+    (void)evict_first;
+#endif
 }
 
 template <int N = 0>
 __device__ __forceinline__ void tma_store_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.wait_group.read %0;" ::"n"(N) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void tma_copy_1d(void *smem_ptr, void *dst_gmem_ptr,
+                                            const void *src_gmem_ptr,
+                                            uint64_t *mbar_ptr,
+                                            uint32_t &phase, int num_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    mbarrier_arrive_and_expect_tx(mbar_ptr, num_bytes);
+    tma_load_1d(smem_ptr, src_gmem_ptr, mbar_ptr, num_bytes);
+    mbarrier_wait(mbar_ptr, phase);
+    tma_store_fence();
+    tma_store_1d(smem_ptr, dst_gmem_ptr, num_bytes);
+    tma_store_wait<0>();
+#else
+    (void)smem_ptr;
+    (void)dst_gmem_ptr;
+    (void)src_gmem_ptr;
+    (void)mbar_ptr;
+    (void)phase;
+    (void)num_bytes;
+#endif
 }
 
 template <typename dtype_t>

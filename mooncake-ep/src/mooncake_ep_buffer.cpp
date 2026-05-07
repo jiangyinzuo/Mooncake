@@ -1,6 +1,8 @@
 #include <mooncake_ep_buffer.h>
 #include <arpa/inet.h>
 #include <glog/logging.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace mooncake {
 
@@ -23,6 +25,24 @@ static bool supportFabricMem() {
         if (!supported) return false;
     }
     return true;
+}
+
+static bool envFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "0") != 0 &&
+           std::strcmp(value, "false") != 0 &&
+           std::strcmp(value, "FALSE") != 0;
+}
+
+static bool supportHopperTma() {
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) return false;
+
+    cudaDeviceProp prop{};
+    err = cudaGetDeviceProperties(&prop, device);
+    if (err != cudaSuccess) return false;
+    return prop.major >= 9;
 }
 
 // Check if IPv6 address is an IPv4-mapped address (::ffff:x.x.x.x)
@@ -67,6 +87,11 @@ MooncakeEpBuffer::MooncakeEpBuffer(int rank, int num_ranks,
     CUDA_CHECK(cudaGetDevice(&device_id));
     CUDA_CHECK(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate,
                                       device_id));
+    tma_recv_copy_enabled_ =
+        supportHopperTma() && !envFlagEnabled("MC_EP_DISABLE_TMA");
+    if (tma_recv_copy_enabled_) {
+        LOG(INFO) << "[EP] Hopper TMA dispatch recv copy path enabled";
+    }
 
     // Allocate gdr_buffer. On MNNVL clusters, use cuMemCreate with a fabric
     // handle so the buffer is accessible cross-node via NVLink fabric.
@@ -277,6 +302,11 @@ MooncakeEpBuffer::dispatch(const torch::Tensor& x,
     int64_t timeout_ticks =
         timeout_us == -1 ? -1
                          : (int64_t)clock_rate_khz * (int64_t)timeout_us / 1000;
+    const int tma_recv_copy_bytes_per_token =
+        hidden * (use_fp8 ? static_cast<int>(sizeof(__nv_fp8_storage_t))
+                          : static_cast<int>(sizeof(nv_bfloat16)));
+    const bool use_tma_recv_copy =
+        tma_recv_copy_enabled_ && tma_recv_copy_bytes_per_token % 16 == 0;
 
     auto launcher = [=](int phases) {
         mooncake::dispatch(
@@ -290,8 +320,8 @@ MooncakeEpBuffer::dispatch(const torch::Tensor& x,
             qp_devctxs, nvlink_available, ipc_peer_ptrs, x.data_ptr(),
             topk_idx.data_ptr<int64_t>(), next_buffer.rdma_recv_signal_buffer,
             num_tokens, hidden, num_max_dispatch_tokens_per_rank, num_topk,
-            num_experts, rank, num_ranks, use_fp8, workspace, launch_stream,
-            timeout_ticks, phases);
+            num_experts, rank, num_ranks, use_fp8, use_tma_recv_copy, workspace,
+            launch_stream, timeout_ticks, phases);
     };
     launcher(return_recv_hook
                  ? LOW_LATENCY_SEND_PHASE

@@ -103,6 +103,7 @@ struct MooncakeEpBuffer {
     void** ipc_peer_ptrs_host = nullptr;
     void** ipc_peer_ptrs = nullptr;
     bool p2p_ipc_all_enabled_ = false;
+    bool tma_recv_copy_enabled_ = false;
 
     // Stream for communication
     at::cuda::CUDAStream comm_stream;

@@ -12,6 +12,11 @@
 
 namespace mooncake {
 
+static __host__ __device__ constexpr size_t align_up_constexpr(
+    size_t value, size_t alignment) {
+    return ((value + alignment - 1) / alignment) * alignment;
+}
+
 static __device__ void device_mutex_lock_system(uint32_t *mutex) {
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system> lock(*mutex);
     // Spin until the mutex is acquired
@@ -150,7 +155,8 @@ static __device__ void __mlx5gda_device_write_rdma_atomic_add_wqe(
     ++ctx->wq_head;
 }
 
-template <bool kUseFP8, int kNumWarpGroups, int kNumWarpsPerGroup, int kHidden>
+template <bool kUseFP8, bool kUseTmaRecvCopy, int kNumWarpGroups,
+          int kNumWarpsPerGroup, int kHidden>
 __global__ __launch_bounds__(kNumWarpGroups * kNumWarpsPerGroup * 32, 1) void
 dispatch(void* packed_recv_x, float* packed_recv_x_scales,
          int* packed_recv_src_info, int64_t* packed_recv_layout_range,
@@ -168,6 +174,18 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
          int num_topk, int num_experts, int rank, int num_ranks,
          int64_t timeout_ticks,
          int phases) {
+    extern __shared__ __align__(128) uint8_t tma_recv_copy_smem[];
+    constexpr size_t kTmaCopyBytes =
+        kHidden * (kUseFP8 ? sizeof(__nv_fp8_storage_t)
+                           : sizeof(nv_bfloat16));
+    constexpr size_t kTmaCopyStrideBytes =
+        align_up_constexpr(kTmaCopyBytes, 128);
+    constexpr size_t kTmaBarrierOffset =
+        kNumWarpGroups * kTmaCopyStrideBytes;
+    constexpr size_t kTmaPhaseOffset =
+        kTmaBarrierOffset +
+        align_up_constexpr(kNumWarpGroups * sizeof(uint64_t), 16);
+
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto warp_id = thread_id / 32, lane_id = get_lane_id();
@@ -437,28 +455,119 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
 
         // Copy tokens
         EP_DEVICE_ASSERT(num_scales <= 64);
-        for (int i = sub_warp_id; i < num_recv_tokens; i += kNumWarpsPerGroup) {
-            // Copy source info
-            const auto src_src_idx = reinterpret_cast<int*>(rdma_recv_x_uint8 + i * num_bytes_per_msg);
-            if (lane_id == 0)
-                recv_src_info[recv_token_begin_idx + i] = ld_nc_global(src_src_idx);
-            __syncwarp();
+        if constexpr (kUseTmaRecvCopy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            auto tma_tile =
+                tma_recv_copy_smem + warp_group_id * kTmaCopyStrideBytes;
+            auto tma_mbarriers = reinterpret_cast<uint64_t*>(
+                tma_recv_copy_smem + kTmaBarrierOffset);
+            auto tma_phases = reinterpret_cast<uint32_t*>(
+                tma_recv_copy_smem + kTmaPhaseOffset);
 
-            // Copy data
-            // NOTES: only 2 load iterations for 7K hidden with 7 unrolls
-            const auto src_data = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(src_src_idx) + sizeof(int4));
-            const auto dst_data = recv_x_int4 + (recv_token_begin_idx + i) * hidden_int4;
-            UNROLLED_WARP_COPY(7, lane_id, hidden_int4, dst_data, src_data, ld_nc_global, st_na_global);
+            // MVP: one warp per warp-group drives one 1D TMA copy at a time.
+            // This keeps shared-memory usage bounded and avoids races between
+            // sub-warps while preserving the existing dispatch receive layout.
+            if (sub_warp_id == 0) {
+                if (lane_id == 0) {
+                    tma_phases[warp_group_id] = 0;
+                    mbarrier_init(tma_mbarriers + warp_group_id, 1);
+                    fence_barrier_init();
+                }
+                __syncwarp();
 
-            // Copy scales
-            if (kUseFP8) {
-                const auto src_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
-                const auto dst_scales = reinterpret_cast<float*>(recv_x_scales + recv_token_begin_idx + i);
-                const auto scale_stride = num_ranks * num_max_dispatch_tokens_per_rank;
-                auto scale_0 = lane_id < num_scales ? ld_nc_global(src_scales + lane_id) : 0;
-                auto scale_1 = (lane_id + 32) < num_scales ? ld_nc_global(src_scales + lane_id + 32) : 0;
-                lane_id < num_scales ? dst_scales[lane_id * scale_stride] = scale_0 : 0.0f;
-                (lane_id + 32) < num_scales ? dst_scales[(lane_id + 32) * scale_stride] = scale_1 : 0.0f;
+                for (int i = 0; i < num_recv_tokens; ++i) {
+                    const auto src_src_idx =
+                        reinterpret_cast<int*>(rdma_recv_x_uint8 +
+                                               i * num_bytes_per_msg);
+                    const auto src_data = reinterpret_cast<const void*>(
+                        reinterpret_cast<uint8_t*>(src_src_idx) +
+                        sizeof(int4));
+                    const auto dst_data = reinterpret_cast<void*>(
+                        recv_x_int4 + (recv_token_begin_idx + i) * hidden_int4);
+                    if (lane_id == 0) {
+                        recv_src_info[recv_token_begin_idx + i] =
+                            ld_nc_global(src_src_idx);
+
+                        tma_copy_1d(tma_tile, dst_data, src_data,
+                                    tma_mbarriers + warp_group_id,
+                                    tma_phases[warp_group_id], kTmaCopyBytes);
+                    }
+                    __syncwarp();
+                    if constexpr (kUseFP8) {
+                        const auto src_scales = reinterpret_cast<const float*>(
+                            reinterpret_cast<const uint8_t*>(src_data) +
+                            hidden_bytes);
+                        const auto dst_scales =
+                            reinterpret_cast<float*>(recv_x_scales +
+                                                     recv_token_begin_idx + i);
+                        const auto scale_stride =
+                            num_ranks * num_max_dispatch_tokens_per_rank;
+                        auto scale_0 =
+                            lane_id < num_scales
+                                ? ld_nc_global(src_scales + lane_id)
+                                : 0;
+                        auto scale_1 =
+                            (lane_id + 32) < num_scales
+                                ? ld_nc_global(src_scales + lane_id + 32)
+                                : 0;
+                        lane_id < num_scales
+                            ? dst_scales[lane_id * scale_stride] = scale_0
+                            : 0.0f;
+                        (lane_id + 32) < num_scales
+                            ? dst_scales[(lane_id + 32) * scale_stride] =
+                                  scale_1
+                            : 0.0f;
+                    }
+                }
+            }
+#else
+            EP_DEVICE_ASSERT(false && "TMA dispatch recv copy requires sm_90");
+#endif
+        } else {
+            for (int i = sub_warp_id; i < num_recv_tokens;
+                 i += kNumWarpsPerGroup) {
+                // Copy source info
+                const auto src_src_idx =
+                    reinterpret_cast<int*>(rdma_recv_x_uint8 +
+                                           i * num_bytes_per_msg);
+                if (lane_id == 0)
+                    recv_src_info[recv_token_begin_idx + i] =
+                        ld_nc_global(src_src_idx);
+                __syncwarp();
+
+                // Copy data
+                // NOTES: only 2 load iterations for 7K hidden with 7 unrolls
+                const auto src_data = reinterpret_cast<int4*>(
+                    reinterpret_cast<uint8_t*>(src_src_idx) + sizeof(int4));
+                const auto dst_data =
+                    recv_x_int4 + (recv_token_begin_idx + i) * hidden_int4;
+                UNROLLED_WARP_COPY(7, lane_id, hidden_int4, dst_data, src_data,
+                                   ld_nc_global, st_na_global);
+
+                // Copy scales
+                if (kUseFP8) {
+                    const auto src_scales = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
+                    const auto dst_scales =
+                        reinterpret_cast<float*>(recv_x_scales +
+                                                 recv_token_begin_idx + i);
+                    const auto scale_stride =
+                        num_ranks * num_max_dispatch_tokens_per_rank;
+                    auto scale_0 =
+                        lane_id < num_scales
+                            ? ld_nc_global(src_scales + lane_id)
+                            : 0;
+                    auto scale_1 =
+                        (lane_id + 32) < num_scales
+                            ? ld_nc_global(src_scales + lane_id + 32)
+                            : 0;
+                    lane_id < num_scales
+                        ? dst_scales[lane_id * scale_stride] = scale_0
+                        : 0.0f;
+                    (lane_id + 32) < num_scales
+                        ? dst_scales[(lane_id + 32) * scale_stride] = scale_1
+                        : 0.0f;
+                }
             }
         }
     }
@@ -477,7 +586,8 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
               int* next_clean_buffer,
               int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
               int num_topk, int num_experts, int rank, int num_ranks, bool use_fp8,
-              void* workspace, cudaStream_t stream, int64_t timeout_ticks, int phases) {
+              bool use_tma_recv_copy, void* workspace, cudaStream_t stream,
+              int64_t timeout_ticks, int phases) {
     constexpr int kNumMaxTopK = 11;
     constexpr int kNumWarpsPerGroup = 4;
     constexpr int kNumWarpGroups = 8;
@@ -491,11 +601,10 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
     auto atomic_counter_per_expert = reinterpret_cast<int*>(workspace);
     auto atomic_finish_counter_per_expert = atomic_counter_per_expert + num_experts;
     EP_HOST_ASSERT(num_experts * sizeof(int) * 2 <= NUM_WORKSPACE_BYTES);
+    const bool launch_tma_recv_copy =
+        use_tma_recv_copy && ((phases & LOW_LATENCY_RECV_PHASE) != 0);
 
-#define DISPATCH_LAUNCH_CASE(hidden) { \
-auto dispatch_func = use_fp8 ? dispatch<true, kNumWarpGroups, kNumWarpsPerGroup, hidden> : \
-                               dispatch<false, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
-LAUNCH_KERNEL(&cfg, dispatch_func, \
+#define DISPATCH_LAUNCH_ARGS \
               packed_recv_x, packed_recv_x_scales, \
               packed_recv_src_info, packed_recv_layout_range, \
               packed_recv_count, active_ranks, \
@@ -509,11 +618,57 @@ LAUNCH_KERNEL(&cfg, dispatch_func, \
               atomic_counter_per_expert, atomic_finish_counter_per_expert, \
               next_clean_buffer, \
               num_tokens, num_max_dispatch_tokens_per_rank, \
-              num_topk, num_experts, rank, num_ranks, timeout_ticks, phases); } break
+              num_topk, num_experts, rank, num_ranks, timeout_ticks, phases
+
+#define DISPATCH_LAUNCH_CASE(hidden) { \
+if (launch_tma_recv_copy) { \
+    if (use_fp8) { \
+        constexpr size_t tma_smem_bytes = \
+            kNumWarpGroups * align_up_constexpr(hidden * sizeof(__nv_fp8_storage_t), 128) + \
+            align_up_constexpr(kNumWarpGroups * sizeof(uint64_t), 16) + \
+            align_up_constexpr(kNumWarpGroups * sizeof(uint32_t), 16); \
+        auto dispatch_func = dispatch<true, true, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
+        cudaFuncAttributes tma_func_attrs{}; \
+        CUDA_CHECK(cudaFuncGetAttributes(&tma_func_attrs, dispatch_func)); \
+        if (tma_func_attrs.binaryVersion >= 90) { \
+            cfg.dynamicSmemBytes = tma_smem_bytes; \
+            CUDA_CHECK(cudaFuncSetAttribute(dispatch_func, \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, \
+                                            static_cast<int>(tma_smem_bytes))); \
+            LAUNCH_KERNEL(&cfg, dispatch_func, DISPATCH_LAUNCH_ARGS); \
+        } else { \
+            auto fallback_func = dispatch<true, false, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
+            LAUNCH_KERNEL(&cfg, fallback_func, DISPATCH_LAUNCH_ARGS); \
+        } \
+    } else { \
+        constexpr size_t tma_smem_bytes = \
+            kNumWarpGroups * align_up_constexpr(hidden * sizeof(nv_bfloat16), 128) + \
+            align_up_constexpr(kNumWarpGroups * sizeof(uint64_t), 16) + \
+            align_up_constexpr(kNumWarpGroups * sizeof(uint32_t), 16); \
+        auto dispatch_func = dispatch<false, true, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
+        cudaFuncAttributes tma_func_attrs{}; \
+        CUDA_CHECK(cudaFuncGetAttributes(&tma_func_attrs, dispatch_func)); \
+        if (tma_func_attrs.binaryVersion >= 90) { \
+            cfg.dynamicSmemBytes = tma_smem_bytes; \
+            CUDA_CHECK(cudaFuncSetAttribute(dispatch_func, \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, \
+                                            static_cast<int>(tma_smem_bytes))); \
+            LAUNCH_KERNEL(&cfg, dispatch_func, DISPATCH_LAUNCH_ARGS); \
+        } else { \
+            auto fallback_func = dispatch<false, false, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
+            LAUNCH_KERNEL(&cfg, fallback_func, DISPATCH_LAUNCH_ARGS); \
+        } \
+    } \
+} else { \
+    auto dispatch_func = use_fp8 ? dispatch<true, false, kNumWarpGroups, kNumWarpsPerGroup, hidden> : \
+                                  dispatch<false, false, kNumWarpGroups, kNumWarpsPerGroup, hidden>; \
+    LAUNCH_KERNEL(&cfg, dispatch_func, DISPATCH_LAUNCH_ARGS); \
+} } break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * 32, stream);
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
+#undef DISPATCH_LAUNCH_ARGS
 }
 
 template <int kNumWarpGroups, int kNumWarpsPerGroup, int kHidden, int kNumMaxTopk>
